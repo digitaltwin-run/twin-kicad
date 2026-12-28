@@ -24,12 +24,33 @@ FOOTPRINT = '''(footprint "SW_TEST"
   (model "${KIPRJMOD}/models/SW_TEST.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)))
 )'''
 
+SYMBOL = '''(kicad_symbol_lib (version 20211123) (generator test)
+  (symbol "SW_TEST"
+    (symbol "SW_TEST_1_1"
+      (pin passive line (at 0 0 0) (length 2.54) (name "A") (number "1"))
+      (pin passive line (at 0 -2.54 0) (length 2.54) (name "B") (number "2"))
+    )
+  )
+)'''
+
+
+def _with_symbol(root: Path, manifest: dict, *, content: str = SYMBOL, name: str = "SW_TEST.kicad_sym") -> dict:
+    symbol = root / "symbols" / name
+    symbol.parent.mkdir(exist_ok=True)
+    symbol.write_text(content, encoding="utf-8")
+    manifest["electrical"]["symbol"] = "canonical:SW_TEST"
+    manifest["eda"]["assets"]["symbol"] = {
+        "path": f"symbols/{name}",
+        "sha256": sha256_file(symbol),
+    }
+    return manifest
+
 
 def _manifest(root: Path, *, status: str = "qualified") -> dict:
     footprint = root / "canonical.pretty" / "SW_TEST.kicad_mod"
     model = root / "models" / "SW_TEST.step"
-    footprint.parent.mkdir()
-    model.parent.mkdir()
+    footprint.parent.mkdir(parents=True)
+    model.parent.mkdir(parents=True)
     footprint.write_text(FOOTPRINT, encoding="utf-8")
     model.write_bytes(b"STEP model")
     pins = [
@@ -107,3 +128,66 @@ def test_component_file_requires_json_object(tmp_path: Path) -> None:
     path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
     with pytest.raises(ComponentManifestError, match="JSON object"):
         validate_component_file(path, tmp_path)
+
+
+def test_component_symbol_asset_validates_hash_and_pins(tmp_path: Path) -> None:
+    manifest = _with_symbol(tmp_path, _manifest(tmp_path))
+    report = validate_component_manifest(manifest, tmp_path, source_ids={"vendor"})
+    assert report.errors == 0
+    assert report.selectable is True
+
+
+def test_component_symbol_rejects_bad_hash_and_pin_mismatch(tmp_path: Path) -> None:
+    manifest = _with_symbol(tmp_path, _manifest(tmp_path))
+    manifest["eda"]["assets"]["symbol"]["sha256"] = "sha256:" + "0" * 64
+    manifest["electrical"]["pin_map"].append({"symbol_pin": "9", "pads": []})
+    manifest["eda"]["pin_map_hash"] = pin_map_hash(manifest["electrical"]["pin_map"])
+    report = validate_component_manifest(manifest, tmp_path, source_ids={"vendor"})
+    codes = {item.code for item in report.findings}
+    assert {"COMPONENT-ASSET-HASH", "COMPONENT-SYMBOL-PIN-MAP"} <= codes
+    assert report.selectable is False
+
+
+def test_component_symbol_rejects_missing_escape_malformed_and_wrong_id(tmp_path: Path) -> None:
+    missing = _manifest(tmp_path / "m")
+    missing["eda"]["assets"]["symbol"] = {"path": "symbols/missing.kicad_sym", "sha256": "sha256:" + "0" * 64}
+    assert any(
+        item.code == "COMPONENT-ASSET-MISSING"
+        for item in validate_component_manifest(missing, tmp_path / "m", source_ids={"vendor"}).findings
+    )
+
+    escape = _manifest(tmp_path / "e")
+    escape["eda"]["assets"]["symbol"] = {"path": "../outside.kicad_sym", "sha256": "sha256:" + "0" * 64}
+    assert any(
+        item.code == "COMPONENT-ASSET-PATH"
+        for item in validate_component_manifest(escape, tmp_path / "e", source_ids={"vendor"}).findings
+    )
+
+    bad = _with_symbol(tmp_path / "b", _manifest(tmp_path / "b"), content="(kicad_symbol_lib")
+    assert any(
+        item.code == "COMPONENT-SYMBOL-PARSE"
+        for item in validate_component_manifest(bad, tmp_path / "b", source_ids={"vendor"}).findings
+    )
+
+    wrong_id = _with_symbol(tmp_path / "w", _manifest(tmp_path / "w"))
+    wrong_id["electrical"]["symbol"] = "canonical:OTHER"
+    assert any(
+        item.code == "COMPONENT-SYMBOL-ID"
+        for item in validate_component_manifest(wrong_id, tmp_path / "w", source_ids={"vendor"}).findings
+    )
+
+
+def test_component_symbol_supports_extends_chain(tmp_path: Path) -> None:
+    extended = '''(kicad_symbol_lib (version 20211123) (generator test)
+      (symbol "BASE"
+        (symbol "BASE_1_1"
+          (pin passive line (at 0 0 0) (length 2.54) (name "A") (number "1"))
+          (pin passive line (at 0 -2.54 0) (length 2.54) (name "B") (number "2"))
+        )
+      )
+      (symbol "SW_TEST" (extends "BASE"))
+    )'''
+    manifest = _with_symbol(tmp_path, _manifest(tmp_path), content=extended)
+    report = validate_component_manifest(manifest, tmp_path, source_ids={"vendor"})
+    assert report.errors == 0
+    assert report.selectable is True

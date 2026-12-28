@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .pcb import inspect_footprint
-from .sexp import children, parse, text
+from .sexp import child, children, head, parse, text
 
 
 class ComponentManifestError(ValueError):
@@ -92,6 +92,99 @@ def _model_bindings(source: str) -> set[str]:
     return {text(node, 1) for node in children(root, "model") if text(node, 1)}
 
 
+def _symbol_pins(source: str, expected_name: str) -> set[str]:
+    root = parse(source)
+    if head(root) != "kicad_symbol_lib":
+        raise ValueError("symbol asset root must be a kicad_symbol_lib expression")
+    symbols = {
+        text(node, 1): node
+        for node in children(root, "symbol")
+        if text(node, 1)
+    }
+    if not expected_name:
+        if len(symbols) != 1:
+            raise LookupError("manifest does not name a symbol and library is ambiguous")
+        current_name = next(iter(symbols))
+    else:
+        current_name = expected_name
+    if current_name not in symbols:
+        raise LookupError(f"library does not contain symbol {current_name!r}")
+
+    pins: set[str] = set()
+    visited: set[str] = set()
+    while current_name:
+        if current_name in visited:
+            raise ValueError(f"cyclic symbol extends chain at {current_name!r}")
+        visited.add(current_name)
+        node = symbols.get(current_name)
+        if node is None:
+            raise LookupError(f"extended symbol {current_name!r} is missing from library")
+        for unit in children(node, "symbol"):
+            for pin in children(unit, "pin"):
+                number = text(child(pin, "number"), 1)
+                if number:
+                    pins.add(number)
+        extends = child(node, "extends")
+        current_name = text(extends, 1) if extends is not None else ""
+    return pins
+
+
+def _validate_symbol_asset(
+    symbol_asset: Any,
+    symbol_id: str,
+    pin_map: Iterable[dict[str, Any]],
+    project_root: Path,
+    findings: list[ComponentFinding],
+) -> None:
+    if not isinstance(symbol_asset, dict):
+        findings.append(ComponentFinding(
+            "COMPONENT-ASSET-PATH", "error", "symbol asset entry must be an object",
+        ))
+        return
+    try:
+        symbol_path = _asset(project_root, symbol_asset.get("path"))
+    except ComponentManifestError as exc:
+        findings.append(ComponentFinding("COMPONENT-ASSET-PATH", "error", str(exc)))
+        return
+    if not symbol_path.is_file():
+        findings.append(ComponentFinding(
+            "COMPONENT-ASSET-MISSING", "error", "symbol asset does not exist",
+            symbol_path.as_posix(),
+        ))
+        return
+    expected_hash = str(symbol_asset.get("sha256", ""))
+    actual_hash = sha256_file(symbol_path)
+    if actual_hash != expected_hash:
+        findings.append(ComponentFinding(
+            "COMPONENT-ASSET-HASH", "error",
+            f"symbol hash differs: expected {expected_hash}, got {actual_hash}",
+            symbol_path.as_posix(),
+        ))
+    symbol_source = symbol_path.read_text(encoding="utf-8", errors="replace")
+    expected_name = symbol_id.split(":", 1)[-1] if symbol_id else ""
+    try:
+        actual_pins = _symbol_pins(symbol_source, expected_name)
+    except LookupError as exc:
+        findings.append(ComponentFinding(
+            "COMPONENT-SYMBOL-ID", "error", str(exc), symbol_path.as_posix(),
+        ))
+        return
+    except ValueError as exc:
+        findings.append(ComponentFinding(
+            "COMPONENT-SYMBOL-PARSE", "error", str(exc), symbol_path.as_posix(),
+        ))
+        return
+    mapped_pins = {str(item.get("symbol_pin", "")) for item in pin_map if item.get("symbol_pin") is not None}
+    missing = sorted(actual_pins - mapped_pins)
+    unknown = sorted(mapped_pins - actual_pins)
+    if missing or unknown:
+        findings.append(ComponentFinding(
+            "COMPONENT-SYMBOL-PIN-MAP", "error",
+            f"symbol pin map must match symbol pins; missing={missing}, unknown={unknown}",
+            symbol_path.as_posix(),
+        ))
+
+
 def validate_component_manifest(
     manifest: dict[str, Any],
     project_root: Path,
@@ -141,6 +234,9 @@ def validate_component_manifest(
                 ))
 
     pin_map = electrical.get("pin_map") or []
+    if "symbol" in assets and assets["symbol"] is not None:
+        symbol_id = str(electrical.get("symbol") or eda.get("symbol") or "")
+        _validate_symbol_asset(assets["symbol"], symbol_id, pin_map, project_root, findings)
     expected_pin_hash = str(eda.get("pin_map_hash", ""))
     actual_pin_hash = pin_map_hash(pin_map)
     if expected_pin_hash != actual_pin_hash:
